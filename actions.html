@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>News</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 12px; font-size: 14px; line-height: 1.45; }
+  .status { color: #888; font-size: 12px; min-height: 1em; margin-bottom: 8px; }
+  .actions { display: flex; gap: 8px; margin-top: 12px; }
+  button { font: inherit; padding: 6px 14px; border: 1px solid rgba(128,128,128,.5); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { background: rgba(128,128,128,.15); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: #0969da; border-color: #0969da; color: #fff; }
+</style>
+</head>
+<body>
+<div class="status" id="status"></div>
+<div class="actions">
+  <button id="mark-read" class="primary" type="button" hidden>Mark as read</button>
+  <button id="refresh" type="button">Refresh</button>
+</div>
+<script>
+"use strict";
+let nextId = 1;
+const pending = {};
+let data = {};
+const status = document.getElementById("status");
+const markBtn = document.getElementById("mark-read");
+const refreshBtn = document.getElementById("refresh");
+
+function sendRequest(method, params) {
+  const id = nextId++;
+  return new Promise(function (resolve, reject) {
+    pending[id] = { resolve: resolve, reject: reject };
+    window.parent.postMessage({ jsonrpc: "2.0", id: id, method: method, params: params }, "*");
+  });
+}
+function callTool(name, args) {
+  return sendRequest("tools/call", { name: name, arguments: args || {} });
+}
+
+window.addEventListener("message", function (event) {
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.id !== undefined && pending[msg.id]) {
+    const p = pending[msg.id];
+    delete pending[msg.id];
+    if (msg.error) p.reject(new Error(msg.error.message || "tool call failed"));
+    else p.resolve(msg.result);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-result") render(msg.params);
+});
+
+window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+
+// Best-effort: leave the current state as a note for the model
+// (ui/update-model-context), so app-side button actions stay visible in the
+// chat context. Hosts without support never answer; fire-and-forget.
+function syncModelContext(note) {
+  sendRequest("ui/update-model-context", {
+    content: [{ type: "text", text: note }],
+    structuredContent: {
+      batch_id: data.batch_id,
+      category: data.category,
+      total_unread: data.total_unread
+    }
+  }).catch(function () {});
+}
+
+// no entry listing: only category, total_unread and batch_id are kept for the buttons
+function render(result) {
+  data = (result && result.structuredContent) || {};
+  const unread = data.total_unread || 0;
+  status.textContent = unread + " unread";
+  markBtn.hidden = unread === 0;
+  markBtn.disabled = false;
+}
+
+markBtn.addEventListener("click", function () {
+  markBtn.disabled = true;
+  status.textContent = "Marking as read …";
+  callTool("mark_read", { batch_id: data.batch_id }).then(function (res) {
+    const n = res && res.structuredContent && res.structuredContent.marked_read;
+    status.textContent = "Marked " + (n != null ? n : "?") + " as read.";
+    markBtn.hidden = true;
+    syncModelContext("User marked " + (n != null ? n : "?") + " entries as read in category " + data.category + ".");
+  }).catch(function (err) {
+    markBtn.disabled = false;
+    status.textContent = String((err && err.message) || err);
+  });
+});
+refreshBtn.addEventListener("click", function () {
+  refreshBtn.disabled = true;
+  markBtn.disabled = true;
+  status.textContent = "Refreshing feeds …";
+  callTool("refresh", {}).then(function () {
+    status.textContent = "Loading " + data.category + " …";
+    return callTool("get_news_by_category", { category: data.category });
+  }).then(function (res) {
+    render(res);
+    syncModelContext("Feeds refreshed. Category " + data.category + " now has " + data.total_unread +
+      " unread entries. Current batch_id: " + data.batch_id);
+  }).catch(function (err) {
+    refreshBtn.disabled = false;
+    markBtn.disabled = false;
+    status.textContent = String((err && err.message) || err);
+  });
+});
+</script>
+</body>
+</html>
